@@ -5404,6 +5404,32 @@ function createRecallCore322() {
   const SHADOW_FILL_COT_PREFIX_RE_ACU = /^\s*(?:<[a-zA-Z0-9_:-]+>[\s\S]*?<\/(?:think(?:ing)?|analysis|CoT|gm_ledger)>\s*)+/i;
   let shadowFillEditTimers_ACU = new Map();
   let shadowFillRunning_ACU = false;
+  let shadowFillSaveTimer_ACU = null;
+  let shadowFillSaveInFlight_ACU = false;
+  let shadowFillSavePending_ACU = false;
+
+  function scheduleShadowFillChatSave_ACU() {
+    if (typeof SillyTavern_API_ACU?.saveChat !== 'function') return;
+    if (shadowFillSaveTimer_ACU) clearTimeout(shadowFillSaveTimer_ACU);
+    shadowFillSaveTimer_ACU = setTimeout(async () => {
+      shadowFillSaveTimer_ACU = null;
+      if (shadowFillSaveInFlight_ACU) {
+        shadowFillSavePending_ACU = true;
+        return;
+      }
+      shadowFillSaveInFlight_ACU = true;
+      try {
+        do {
+          shadowFillSavePending_ACU = false;
+          await SillyTavern_API_ACU.saveChat();
+        } while (shadowFillSavePending_ACU);
+      } catch (e) {
+        logWarn_ACU('[影子填表] 保存聊天設定失敗:', e);
+      } finally {
+        shadowFillSaveInFlight_ACU = false;
+      }
+    }, 600);
+  }
 
   function shadowFillStripReasoning_ACU(text) {
     let s = String(text || '');
@@ -6238,7 +6264,7 @@ function createRecallCore322() {
     }
   }
 
-  async function saveShadowFillSettings_ACU(nextSettings, { chat = SillyTavern_API_ACU?.chat, isolationKey = getCurrentIsolationKey_ACU(), save = true } = {}) {
+  function saveShadowFillSettings_ACU(nextSettings, { chat = SillyTavern_API_ACU?.chat, isolationKey = getCurrentIsolationKey_ACU(), save = true } = {}) {
     const normalized = normalizeShadowFillSettings_ACU(nextSettings);
     const first = getChatFirstLayerMessage_ACU(chat);
     if (!first) return normalized;
@@ -6246,9 +6272,7 @@ function createRecallCore322() {
     if (!container.shadowFill || typeof container.shadowFill !== 'object') container.shadowFill = {};
     container.shadowFill[isolationKey] = normalized;
     first[CHAT_SCOPED_CONFIG_FIELD_ACU] = container;
-    if (save) {
-      try { await SillyTavern_API_ACU.saveChat?.(); } catch (e) { logWarn_ACU('[影子填表] 保存聊天設定失敗:', e); }
-    }
+    if (save) scheduleShadowFillChatSave_ACU();
     return normalized;
   }
 
@@ -21110,7 +21134,7 @@ const DatabaseAPI_ACU = {
     } catch (e) { /* 只是診斷資訊 */ }
     lastFinishedRecallDiag_ACU = null;
     return {
-      version: '5.9', // [v5.9] 完整 5 表影子填表引擎（全局/紀要含N合一/隊伍含同行門檻/主角技能含細分狀態/主角信息持有金雙軌＋開局防呆＋非平行線唯讀AM參考）；[v5.88] 方案B 隊員持有物品自動同步
+      version: '5.9', // [v5.9] 完整 5 表影子填表引擎（全局/紀要含N合一/隊伍含同行門檻/主角技能含細分狀態/主角信息持有金雙軌＋開局防呆＋非平行線唯讀AM參考＋防抖即時UI存檔）；[v5.88] 方案B 隊員持有物品自動同步
       time: new Date().toString(),
       preset: settings_ACU?.plotApiPreset || '',
       model,
@@ -38184,27 +38208,31 @@ insertRow(1, ["時間2", "大綱事件2...", "關鍵詞"]);
         `#${SCRIPT_ID_PREFIX_ACU}-parallel-custom`, `#${SCRIPT_ID_PREFIX_ACU}-parallel-forbid`,
       ].join(', ')).on('change', () => { saveParallelUi_ACU(); });
 
-      // [v5.89 影子填表] UI 綁定（聊天／隔離級存儲）
-      const saveShadowFillUi_ACU = async () => {
+      // [v5.89/v5.9 影子填表] UI 綁定（即時同步 UI + 背景防抖存檔，避免大存檔 saveChat 延遲造成狀態競態跳回）
+      const saveShadowFillUi_ACU = (triggerId = '') => {
+        const prev = getShadowFillSettings_ACU();
         const enabled = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-shadow-fill-enabled`).is(':checked');
         const tables = {};
         for (const a of SHADOW_FILL_ADAPTERS_ACU) {
           tables[a.id] = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-shadow-fill-table-${a.id}`).is(':checked');
         }
         const summaryEveryN = Number($popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-shadow-fill-summary-n`).val());
-        const saved = await saveShadowFillSettings_ACU({ enabled, tables, summaryEveryN });
+        const saved = saveShadowFillSettings_ACU({ enabled, tables, summaryEveryN });
         $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-shadow-fill-options`).toggle(saved.enabled);
         $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-shadow-fill-summary-n`).val(saved.summaryEveryN);
         $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-shadow-fill-summary-n-wrap`).toggle(!!saved.tables.summary);
         applyShadowFillInjection_ACU(saved.enabled);
-        showToastr_ACU('info', saved.enabled ? '當前聊天已啟用「影子填表」。' : '當前聊天已關閉「影子填表」。');
+        if (prev.enabled !== saved.enabled || triggerId === `${SCRIPT_ID_PREFIX_ACU}-shadow-fill-enabled`) {
+          showToastr_ACU('info', saved.enabled ? '當前聊天已啟用「影子填表」。' : '當前聊天已關閉「影子填表」。');
+        }
       };
       $popupInstance_ACU.find([
         `#${SCRIPT_ID_PREFIX_ACU}-shadow-fill-enabled`,
         `#${SCRIPT_ID_PREFIX_ACU}-shadow-fill-summary-n`,
         ...SHADOW_FILL_ADAPTERS_ACU.map(a => `#${SCRIPT_ID_PREFIX_ACU}-shadow-fill-table-${a.id}`),
-      ].join(', ')).on('change', () => { saveShadowFillUi_ACU(); });
-      $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-shadow-fill-run-latest`).on('click', async () => {
+      ].join(', ')).off('change.acuShadowFill').on('change.acuShadowFill', function() { saveShadowFillUi_ACU(this.id || ''); });
+      syncShadowFillUi_ACU();
+      $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-shadow-fill-run-latest`).off('click.acuShadowFill').on('click.acuShadowFill', async () => {
         if (!isShadowFillEnabled_ACU()) {
           showToastr_ACU('warning', '請先勾選啟用影子填表與至少一張表。');
           return;
